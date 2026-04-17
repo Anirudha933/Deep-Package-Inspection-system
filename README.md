@@ -11,13 +11,14 @@ This document explains **everything** about this project - from basic networking
 2. [Networking Background](#2-networking-background)
 3. [Project Overview](#3-project-overview)
 4. [File Structure](#4-file-structure)
-5. [The Journey of a Packet (Simple Version)](#5-the-journey-of-a-packet-simple-version)
-6. [The Journey of a Packet (Multi-threaded Version)](#6-the-journey-of-a-packet-multi-threaded-version)
-7. [Deep Dive: Each Component](#7-deep-dive-each-component)
-8. [How SNI Extraction Works](#8-how-sni-extraction-works)
-9. [How Blocking Works](#9-how-blocking-works)
-10. [Building and Running](#10-building-and-running)
-11. [Understanding the Output](#11-understanding-the-output)
+5. [Project Architecture](#5-project-architecture)
+6. [The Journey of a Packet (Simple Version)](#6-the-journey-of-a-packet-simple-version)
+7. [The Journey of a Packet (Multi-threaded Version)](#7-the-journey-of-a-packet-multi-threaded-version)
+8. [Deep Dive: Each Component](#8-deep-dive-each-component)
+9. [How SNI Extraction Works](#9-how-sni-extraction-works)
+10. [How Blocking Works](#10-how-blocking-works)
+11. [Building and Running](#11-building-and-running)
+12. [Understanding the Output](#12-understanding-the-output)
 
 ---
 
@@ -175,7 +176,319 @@ packet_analyzer/
 
 ---
 
-## 5. The Journey of a Packet (Simple Version)
+## 5. Project Architecture
+
+### 5.1 Layered Architecture Overview
+
+The DPI Engine follows a **three-layer architecture** designed for separation of concerns and scalability:
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│                    APPLICATION LAYER                         │
+│  ┌──────────────────────────────────────────────────────┐  │
+│  │  DPI Engine (main_working.cpp or dpi_mt.cpp)         │  │
+│  │  Orchestrates the entire packet processing pipeline  │  │
+│  └──────────────────────────────────────────────────────┘  │
+├──────────────────────────────────────────────────────────────┤
+│                    PROCESSING LAYER                          │
+│  ┌────────────────┐  ┌────────────────┐  ┌──────────────┐  │
+│  │  Packet Parser │  │ SNI Extractor  │  │ Rule Manager │  │
+│  │  classifies &  │  │  extracts app  │  │  checks if   │  │
+│  │  extracts      │  │  identity from │  │  packet is   │  │
+│  │  5-tuple       │  │  payload       │  │  blocked     │  │
+│  └────────────────┘  └────────────────┘  └──────────────┘  │
+│  ┌────────────────┐  ┌────────────────┐                     │
+│  │ Connection     │  │ Load Balancer  │                     │
+│  │ Tracker        │  │ distributes    │                     │
+│  │ maintains flow │  │ work to threads│                     │
+│  │ state          │  │ (MT only)      │                     │
+│  └────────────────┘  └────────────────┘                     │
+├──────────────────────────────────────────────────────────────┤
+│                    I/O & UTILITY LAYER                       │
+│  ┌────────────────┐  ┌────────────────┐  ┌──────────────┐  │
+│  │  PCAP Reader   │  │  PCAP Writer   │  │Types & Utils │  │
+│  │  ingests raw   │  │  outputs       │  │ data structs │  │
+│  │  packets       │  │  filtered      │  │ & helpers    │  │
+│  │                │  │  packets       │  │              │  │
+│  └────────────────┘  └────────────────┘  └──────────────┘  │
+└──────────────────────────────────────────────────────────────┘
+```
+
+### 5.2 Component Dependency Graph
+
+```
+┌─────────────────────┐
+│   main_working.cpp  │  (Entry point - Simple version)
+│   or dpi_mt.cpp     │  (Entry point - Multi-threaded)
+└──────────┬──────────┘
+           │
+           ├─────────────────────────────────────────────┐
+           │                                             │
+           ▼                                             ▼
+    ┌──────────────┐                            ┌──────────────┐
+    │ PcapReader   │                            │ RuleManager  │
+    │              │                            │              │
+    │ depends on:  │                            │ depends on:  │
+    │ - types.h   │                            │ - types.h    │
+    └──────────────┘                            └──────────────┘
+           │
+           ▼
+    ┌──────────────┐
+    │PacketParser  │
+    │              │
+    │ depends on:  │
+    │ - types.h   │
+    └──────┬───────┘
+           │
+           ▼
+    ┌──────────────┐
+    │SNIExtractor  │
+    │              │
+    │ depends on:  │
+    │ - types.h   │
+    │ - packet_   │
+    │   parser.h  │
+    └──────────────┘
+           │
+           ├─────────────────────────┐
+           │                         │
+           ▼                         ▼
+    ┌──────────────┐        ┌──────────────┐
+    │ConnTracker   │        │LoadBalancer  │
+    │(MT only)     │        │(MT only)     │
+    └──────────────┘        └──────────────┘
+           │                       │
+           └───────────┬───────────┘
+                       │
+                       ▼
+            ┌────────────────────┐
+            │  ThreadSafeQueue   │
+            │  (for thread sync) │
+            └────────────────────┘
+```
+
+### 5.3 Data Flow Architecture
+
+#### Simple Version (Single-threaded)
+
+```
+                    ┌─────────────┐
+                    │  input.pcap │
+                    └──────┬──────┘
+                           │
+                           ▼
+                    ┌──────────────┐
+                    │ PcapReader   │  Read raw packet bytes
+                    │              │  from disk
+                    └──────┬───────┘
+                           │ RawPacket
+                           │
+                           ▼
+                    ┌──────────────────────┐
+                    │ PacketParser         │  Parse headers:
+                    │                      │  Extract IPs, Ports,
+                    │ (Layers 2, 3, 4)     │  Protocol
+                    └──────┬───────────────┘
+                           │ ParsedPacket
+                           │
+                           ▼
+                    ┌──────────────────────┐
+                    │ SNIExtractor         │  Deep packet inspection:
+                    │                      │  Extract domain from TLS
+                    │ (Layer 7)            │  payload if HTTPS
+                    └──────┬───────────────┘
+                           │ with SNI/AppType
+                           │
+                           ▼
+                    ┌──────────────────────┐
+                    │ RuleManager          │  Check if packet
+                    │                      │  matches blocking rules
+                    │ isBlocked()          │
+                    └──────┬───────────────┘
+                           │
+                    ┌──────▼──────┐
+                    │             │
+              Blocked?       Not Blocked?
+                    │             │
+                    ▼             ▼
+               [DROP]      ┌──────────────┐
+                           │ PcapWriter   │  Write allowed packets
+                           │              │  to output file
+                           └──────┬───────┘
+                                  │
+                                  ▼
+                           ┌──────────────┐
+                           │ output.pcap  │
+                           └──────────────┘
+                                  │
+                                  ▼
+                           ┌──────────────┐
+                           │   Report     │  Collect statistics:
+                           │              │  - Apps identified
+                           │  Statistics  │  - Bytes/Packets blocked
+                           │              │  - Top domains
+                           └──────────────┘
+```
+
+#### Multi-threaded Version (High Performance)
+
+```
+              ┌──────────────┐
+              │  input.pcap  │
+              └────────┬─────┘
+                       │
+                       ▼
+              ┌─────────────────────────┐
+              │   READER THREAD         │
+              │ (Main/Primary Thread)   │
+              │                         │
+              │ - Reads PCAP sequentially
+              │ - Hash(5-tuple) % LB_count
+              │ - Route to Load Balancer
+              └────┬──────┬──────┬─────┘
+                   │      │      │
+         ┌─────────┘      │      └──────────┐
+         │                │                 │
+         ▼                ▼                 ▼
+    ┌────────┐       ┌────────┐       ┌────────┐
+    │LB Queue│       │LB Queue│       │LB Queue│     N Load Balancers
+    └────┬───┘       └────┬───┘       └────┬───┘
+         │                │                │
+         ▼                ▼                ▼
+    ┌───────────┐   ┌───────────┐   ┌───────────┐
+    │  LB  T0   │   │  LB  T1   │   │  LB  Tn   │   Load Balancer Threads
+    │           │   │           │   │           │   (Hash to Fast Paths)
+    │Hash % FP_ │   │Hash % FP_ │   │Hash % FP_ │
+    │count      │   │count      │   │count      │
+    └─┬─┬─┬─┬───┘   └─┬─┬─┬─┬───┘   └─┬─┬─┬─┬───┘
+      │ │ │ │         │ │ │ │         │ │ │ │
+   ┌──┘ │ │ └─────────┘ │ │ └─────────┘ │ │ 
+   │    │ │             │ │             │ │
+┌──▼────┼─┼─┐       ┌────▼─┼─────┐  ┌───┼─▼──────┐
+│FP Queues  │       │FP Queues    │  │FP Queues  │
+└──┬────┬───┘       └────┬──┬─────┘  └───┬──┬────┘
+   │    │                │  │            │  │
+   ▼    ▼                ▼  ▼            ▼  ▼
+┌────────┐┌────────┐ ┌────────┐┌────────┐┌────────┐
+│FP T0   ││FP T1   │ │FP T2   ││FP T3   ││FP Tm   │  M Fast Path Threads
+│        ││        │ │        ││        ││        │  (Parallel DPI)
+│Per-FP  ││Per-FP  │ │Per-FP  ││Per-FP  ││Per-FP  │
+│Flow    ││Flow    │ │Flow    ││Flow    ││Flow    │
+│Table   ││Table   │ │Table   ││Table   ││Table   │
+└────┬───┘└────┬───┘ └────┬───┘└────┬───┘└────┬───┘
+     │         │          │         │          │
+     └──────────┴──────────┼─────────┴──────────┘
+                           │
+                           ▼
+                 ┌──────────────────┐
+                 │  Output Queue    │  Thread-safe queue
+                 │  (Decision: OK   │  collects results from
+                 │   or DROP)       │  all Fast Paths
+                 └──────┬───────────┘
+                        │
+                        ▼
+                 ┌──────────────────┐
+                 │   WRITER THREAD  │  Writes to output file
+                 │   (Serializes)   │  Maintains order if needed
+                 └──────┬───────────┘
+                        │
+                        ▼
+                 ┌──────────────────┐
+                 │   output.pcap    │
+                 └──────────────────┘
+```
+
+### 5.4 Component Responsibilities Matrix
+
+| Component | Layer | Responsibility | Input | Output | Thread-Safe? |
+|-----------|-------|-----------------|-------|--------|:-------------:|
+| **PcapReader** | I/O | Read raw PCAP file sequentially | File path | RawPacket + header | Yes (read-only) |
+| **PacketParser** | Processing | Parse L2/L3/L4 headers extract 5-tuple | RawPacket | ParsedPacket | Yes (stateless) |
+| **SNIExtractor** | Processing | Parse TLS payload extract domain name | Payload + port | SNI string, AppType | Yes (stateless) |
+| **ConnectionTracker** | Processing | Maintain per-flow state (MT only) | FiveTuple | Flow state | No (per-thread) |
+| **RuleManager** | Processing | Check blocking policies | FiveTuple, AppType, SNI | Blocked flag | Yes (read-mostly) |
+| **LoadBalancer** | Processing | Distribute packets to Fast Paths (MT only) | Packet + hash | Route decision | Yes (uses queues) |
+| **FastPath** | Processing | Classify & inspect packets (MT only) | Packet | Classification result | No (per-thread) |
+| **ThreadSafeQueue** | Utility | Pass packets between threads (MT only) | Any object | Any object | Yes (lock-based) |
+| **Types** | Utility | Define data structures & conversions | N/A | Enums, structs | Yes (stateless) |
+
+### 5.5 Threading Model (Multi-threaded Version)
+
+#### Thread Pool Configuration
+
+```
+Thread Type         Quantity                    Purpose
+────────────────────────────────────────────────────────────────
+Reader Thread       1 (Primary)                 Ingest packets from disk
+Load Balancer       CPU_CORES / 2 (typical 2-4) Distribute work
+Fast Path           CPU_CORES / 2 (typical 4-8) DPI processing (parallel)
+Writer Thread       1 (Output)                  Serialize results to disk
+
+Total threads ≈ CPU_CORES + 2
+```
+
+#### Consistency Guarantees
+
+**Consistent Hashing ensures:**
+- All packets from the same connection (5-tuple) go to the **same Fast Path thread**
+- This prevents race conditions on per-flow state
+- Lock-free per-flow updates (each FP thread has its own flow table)
+
+```
+Example: Connection between Client A and Server B
+
+Packet 1 (SYN):      hash(5-tuple) = 0x1234 % 4 = 2  → FP Thread 2
+Packet 2 (SYN-ACK):  hash(5-tuple) = 0x1234 % 4 = 2  → FP Thread 2
+Packet 3 (TLS):      hash(5-tuple) = 0x1234 % 4 = 2  → FP Thread 2
+Packet 4 (Data):     hash(5-tuple) = 0x1234 % 4 = 2  → FP Thread 2
+
+✓ FP Thread 2 can safely process state without locks
+✓ If Packet 3 contains SNI, all later packets know it's blocked
+```
+
+#### Lock-Free Communication
+
+**ThreadSafeQueue** uses a mutex + condition variable:
+
+```cpp
+// Producer (LB Thread)
+lb_output_queue.push(packet);
+
+// Consumer (FP Thread)
+Packet pkt = fp_input_queue.pop();  // Blocks if empty
+```
+
+**Benefits:**
+- Lock contention only at queue boundaries (brief)
+- Processing loop is lock-free
+- No busy-waiting; threads sleep when queues are empty
+
+### 5.6 Design Patterns Used
+
+1. **Pipeline Architecture**: Reader → LB → FP → Writer
+2. **Consistent Hashing**: Deterministic packet routing
+3. **Thread-Pool Pattern**: Reusable worker threads
+4. **Producer-Consumer Pattern**: Thread-safe queues between stages
+5. **Per-Thread State**: No global locks for flow tables
+6. **Hash Map (Unordered Map)**: Fast flow lookup by 5-tuple
+
+### 5.7 Performance Characteristics
+
+| Operation | Complexity | Notes |
+|-----------|-----------|-------|
+| Read PCAP | O(1) per packet | Sequential disk I/O |
+| Parse headers | O(1) | Fixed offsets & sizes |
+| SNI extraction | O(payload_size) | Linear scan of TLS extensions |
+| Flow lookup | O(1) avg | Hash map with FiveTuple key |
+| Rule matching | O(rule_count) | Pre-compiled rules |
+| Hash (5-tuple) | O(1) | Integer hashing |
+| Queue push/pop | O(1) | Amortized with locks |
+
+**Multi-threaded Speedup**: ~N × where N = number of Fast Path threads (ideal case)
+
+---
+
+## 6. The Journey of a Packet (Simple Version)
 
 Let's trace a single packet through `main_working.cpp`:
 
@@ -390,7 +703,7 @@ for (const auto& [tuple, flow] : flows) {
 
 ---
 
-## 6. The Journey of a Packet (Multi-threaded Version)
+## 7. The Journey of a Packet (Multi-threaded Version)
 
 The multi-threaded version (`dpi_mt.cpp`) adds **parallelism** for high performance:
 
@@ -560,7 +873,7 @@ class TSQueue {
 
 ---
 
-## 7. Deep Dive: Each Component
+## 8. Deep Dive: Each Component
 
 ### pcap_reader.h / pcap_reader.cpp
 
@@ -689,7 +1002,7 @@ AppType sniToAppType(const std::string& sni) {
 
 ---
 
-## 8. How SNI Extraction Works
+## 9. How SNI Extraction Works
 
 ### The TLS Handshake
 
@@ -803,7 +1116,7 @@ std::optional<std::string> SNIExtractor::extract(
 
 ---
 
-## 9. How Blocking Works
+## 10. How Blocking Works
 
 ### Rule Types
 
@@ -862,7 +1175,7 @@ Connection to YouTube:
 
 ---
 
-## 10. Building and Running
+## 11. Building and Running
 
 ### Prerequisites
 
@@ -923,7 +1236,7 @@ python3 generate_test_pcap.py
 
 ---
 
-## 11. Understanding the Output
+## 12. Understanding the Output
 
 ### Sample Output
 
@@ -992,7 +1305,7 @@ python3 generate_test_pcap.py
 
 ---
 
-## 12. Extending the Project
+## 13. Extending the Project
 
 ### Ideas for Improvement
 
